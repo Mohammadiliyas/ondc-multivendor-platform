@@ -6,7 +6,7 @@ from unittest.mock import patch
 import hashlib, hmac, json
 from django.contrib.auth.models import User
 from rest_framework.test import APIClient
-from .models import Vendor, Category, Product, Order, OrderItem, InventoryMovement, VendorFulfillment, PaymentRecord, PaymentWebhookEvent, RefundRecord, VendorSettlement
+from .models import Vendor, Category, Product, Order, OrderItem, InventoryMovement, VendorFulfillment, PaymentRecord, PaymentWebhookEvent, RefundRecord, VendorSettlement, UserVerification
 
 class MarketplaceAPITests(TestCase):
     def setUp(self):
@@ -22,12 +22,41 @@ class MarketplaceAPITests(TestCase):
     def test_health_and_public_catalog(self):
         self.assertEqual(self.client.get('/api/health/').status_code, 200)
         self.assertEqual(len(self.client.get('/api/catalog/').json()['results']), 1)
-    def test_registration_does_not_allow_privilege_escalation(self):
-        response = self.client.post('/api/auth/register/', {'username':'newuser','password':'StrongPass123!','is_staff':True,'is_superuser':True}, format='json')
-        self.assertEqual(response.status_code, 201)
+    @patch('store.api_views._issue_signup_otps')
+    def test_registration_does_not_allow_privilege_escalation(self, issue_otps):
+        response = self.client.post('/api/auth/register/', {
+            'username':'newuser', 'email':'newuser@example.com',
+            'phone':'+919876543210', 'password':'StrongPass123!',
+            'is_staff':True, 'is_superuser':True
+        }, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
         user = User.objects.get(username='newuser')
         self.assertFalse(user.is_staff)
         self.assertFalse(user.is_superuser)
+        self.assertFalse(user.is_active)
+        issue_otps.assert_called_once()
+
+    def test_login_requires_both_phone_and_email_verification(self):
+        user = User.objects.create_user(username='verified_candidate', password='StrongPass123!')
+        verification = UserVerification.objects.create(
+            user=user, phone='+919876543211', phone_verified=True, email_verified=False
+        )
+        response = self.client.post('/api/token/', {
+            'username':verification.phone, 'password':'StrongPass123!'
+        }, format='json')
+        self.assertEqual(response.status_code, 401)
+
+    def test_verified_mobile_login_returns_access_and_refresh_tokens(self):
+        user = User.objects.create_user(username='verified_buyer', password='StrongPass123!')
+        verification = UserVerification.objects.create(
+            user=user, phone='+919876543212', phone_verified=True, email_verified=True
+        )
+        response = self.client.post('/api/token/', {
+            'username':verification.phone, 'password':'StrongPass123!'
+        }, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIn('access', response.data)
+        self.assertIn('refresh', response.data)
     def test_vendor_cannot_create_product_before_approval(self):
         pending = User.objects.create_user(username='pending', password='StrongPass123!')
         Vendor.objects.create(owner=pending, store_name='Pending Store')
